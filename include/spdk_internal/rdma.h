@@ -93,6 +93,29 @@ enum spdk_rdma_memory_map_role {
 };
 
 /**
+ * Return true if an RDMA device is allowed by the optional revision allowlist.
+ *
+ * The allowlist is disabled unless SPDK_RDMA_ALLOWED_BDFS or
+ * SPDK_RDMA_ALLOWED_DEVICES is set. When enabled, only matching devices should
+ * be opened by SPDK RDMA transports.
+ */
+bool spdk_rdma_device_is_allowed(struct ibv_device *device);
+
+/**
+ * Return a NULL-terminated array of opened RDMA device contexts.
+ *
+ * Without an allowlist this is equivalent to rdma_get_devices(). With an
+ * allowlist, this opens only the allowed devices and never opens skipped HCAs.
+ * The returned array must be freed with spdk_rdma_free_devices().
+ */
+struct ibv_context **spdk_rdma_get_devices(int *num_devs);
+
+/**
+ * Free a context array returned by spdk_rdma_get_devices().
+ */
+void spdk_rdma_free_devices(struct ibv_context **contexts);
+
+/**
  * Create RDMA SRQ
  *
  * \param init_attr Pointer to SRQ init attr

@@ -5,6 +5,7 @@
 
 #include <rdma/rdma_cma.h>
 
+#include "spdk/stdinc.h"
 #include "spdk/log.h"
 #include "spdk/env.h"
 #include "spdk/string.h"
@@ -33,9 +34,276 @@ struct spdk_rdma_mem_map {
 static pthread_mutex_t g_dev_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct ibv_context **g_ctx_list = NULL;
 static TAILQ_HEAD(, spdk_rdma_device) g_dev_list = TAILQ_HEAD_INITIALIZER(g_dev_list);
+static pthread_mutex_t g_allowed_ctx_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct ibv_context **g_allowed_ctx_list = NULL;
+static int g_allowed_ctx_count = 0;
 
 static LIST_HEAD(, spdk_rdma_mem_map) g_rdma_mr_maps = LIST_HEAD_INITIALIZER(&g_rdma_mr_maps);
 static pthread_mutex_t g_rdma_mr_maps_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+#define SPDK_RDMA_ALLOWED_BDFS_ENV "SPDK_RDMA_ALLOWED_BDFS"
+#define SPDK_RDMA_ALLOWED_DEVICES_ENV "SPDK_RDMA_ALLOWED_DEVICES"
+
+static bool
+rdma_allowlist_has_value(const char *list)
+{
+	if (list == NULL) {
+		return false;
+	}
+
+	while (*list != '\0') {
+		if (*list != ',' && !isspace((unsigned char)*list)) {
+			return true;
+		}
+		list++;
+	}
+
+	return false;
+}
+
+static bool
+rdma_allowlist_enabled(void)
+{
+	return rdma_allowlist_has_value(getenv(SPDK_RDMA_ALLOWED_BDFS_ENV)) ||
+	       rdma_allowlist_has_value(getenv(SPDK_RDMA_ALLOWED_DEVICES_ENV));
+}
+
+static bool
+rdma_allowlist_contains(const char *list, const char *value)
+{
+	const char *start, *end;
+	size_t value_len;
+
+	if (!rdma_allowlist_has_value(list) || value == NULL) {
+		return false;
+	}
+
+	value_len = strlen(value);
+	start = list;
+	while (*start != '\0') {
+		while (*start == ',' || isspace((unsigned char)*start)) {
+			start++;
+		}
+
+		end = start;
+		while (*end != '\0' && *end != ',') {
+			end++;
+		}
+		while (end > start && isspace((unsigned char)*(end - 1))) {
+			end--;
+		}
+
+		if ((size_t)(end - start) == value_len && strncmp(start, value, value_len) == 0) {
+			return true;
+		}
+
+		start = (*end == ',') ? end + 1 : end;
+	}
+
+	return false;
+}
+
+static int
+rdma_device_get_bdf(const char *device_name, char *bdf, size_t bdf_len)
+{
+	char device_path[PATH_MAX];
+	char resolved_path[PATH_MAX];
+	const char *base;
+	int rc;
+
+	if (device_name == NULL || bdf == NULL || bdf_len == 0) {
+		return -EINVAL;
+	}
+
+	rc = snprintf(device_path, sizeof(device_path), "/sys/class/infiniband/%s/device", device_name);
+	if (rc < 0 || (size_t)rc >= sizeof(device_path)) {
+		return -ENAMETOOLONG;
+	}
+
+	if (realpath(device_path, resolved_path) == NULL) {
+		return -errno;
+	}
+
+	base = strrchr(resolved_path, '/');
+	if (base == NULL || *(base + 1) == '\0') {
+		return -EINVAL;
+	}
+
+	rc = snprintf(bdf, bdf_len, "%s", base + 1);
+	if (rc < 0 || (size_t)rc >= bdf_len) {
+		return -ENAMETOOLONG;
+	}
+
+	return 0;
+}
+
+bool
+spdk_rdma_device_is_allowed(struct ibv_device *device)
+{
+	const char *device_name;
+	char bdf[32];
+
+	if (!rdma_allowlist_enabled()) {
+		return true;
+	}
+
+	if (device == NULL) {
+		return false;
+	}
+
+	device_name = ibv_get_device_name(device);
+	if (rdma_allowlist_contains(getenv(SPDK_RDMA_ALLOWED_DEVICES_ENV), device_name)) {
+		return true;
+	}
+
+	if (rdma_device_get_bdf(device_name, bdf, sizeof(bdf)) == 0 &&
+	    rdma_allowlist_contains(getenv(SPDK_RDMA_ALLOWED_BDFS_ENV), bdf)) {
+		return true;
+	}
+
+	SPDK_NOTICELOG("Skipping RDMA device %s due to %s/%s\n",
+		       device_name ? device_name : "<unknown>",
+		       SPDK_RDMA_ALLOWED_BDFS_ENV, SPDK_RDMA_ALLOWED_DEVICES_ENV);
+	return false;
+}
+
+static struct ibv_context **
+rdma_get_allowed_devices(int *num_devs)
+{
+	struct ibv_device **devices;
+	struct ibv_context **contexts;
+	struct ibv_context **ctx_copy;
+	int num_devices = 0;
+	int allowed = 0;
+	int i;
+	const char *allowed_bdfs;
+	const char *allowed_devices;
+
+	pthread_mutex_lock(&g_allowed_ctx_mutex);
+	if (g_allowed_ctx_list != NULL) {
+		ctx_copy = calloc(g_allowed_ctx_count + 1, sizeof(*ctx_copy));
+		if (ctx_copy == NULL) {
+			pthread_mutex_unlock(&g_allowed_ctx_mutex);
+			errno = ENOMEM;
+			return NULL;
+		}
+		memcpy(ctx_copy, g_allowed_ctx_list, g_allowed_ctx_count * sizeof(*ctx_copy));
+		if (num_devs != NULL) {
+			*num_devs = g_allowed_ctx_count;
+		}
+		pthread_mutex_unlock(&g_allowed_ctx_mutex);
+		return ctx_copy;
+	}
+
+	devices = ibv_get_device_list(&num_devices);
+	if (devices == NULL) {
+		SPDK_ERRLOG("ibv_get_device_list() failed: %s (%d)\n", spdk_strerror(errno), errno);
+		pthread_mutex_unlock(&g_allowed_ctx_mutex);
+		return NULL;
+	}
+
+	contexts = calloc(num_devices + 1, sizeof(*contexts));
+	if (contexts == NULL) {
+		ibv_free_device_list(devices);
+		pthread_mutex_unlock(&g_allowed_ctx_mutex);
+		errno = ENOMEM;
+		return NULL;
+	}
+
+	for (i = 0; i < num_devices; i++) {
+		if (!spdk_rdma_device_is_allowed(devices[i])) {
+			continue;
+		}
+
+		contexts[allowed] = ibv_open_device(devices[i]);
+		if (contexts[allowed] == NULL) {
+			SPDK_ERRLOG("ibv_open_device(%s) failed: %s (%d)\n",
+				    ibv_get_device_name(devices[i]), spdk_strerror(errno), errno);
+			for (i = 0; contexts[i] != NULL; i++) {
+				ibv_close_device(contexts[i]);
+			}
+			free(contexts);
+			ibv_free_device_list(devices);
+			pthread_mutex_unlock(&g_allowed_ctx_mutex);
+			return NULL;
+		}
+		allowed++;
+	}
+
+	ibv_free_device_list(devices);
+
+	if (allowed == 0) {
+		allowed_bdfs = getenv(SPDK_RDMA_ALLOWED_BDFS_ENV);
+		allowed_devices = getenv(SPDK_RDMA_ALLOWED_DEVICES_ENV);
+		SPDK_ERRLOG("No RDMA devices match %s=%s or %s=%s\n",
+			    SPDK_RDMA_ALLOWED_BDFS_ENV, allowed_bdfs ? allowed_bdfs : "",
+			    SPDK_RDMA_ALLOWED_DEVICES_ENV, allowed_devices ? allowed_devices : "");
+		free(contexts);
+		pthread_mutex_unlock(&g_allowed_ctx_mutex);
+		errno = ENODEV;
+		return NULL;
+	}
+
+	g_allowed_ctx_list = contexts;
+	g_allowed_ctx_count = allowed;
+
+	ctx_copy = calloc(g_allowed_ctx_count + 1, sizeof(*ctx_copy));
+	if (ctx_copy == NULL) {
+		pthread_mutex_unlock(&g_allowed_ctx_mutex);
+		errno = ENOMEM;
+		return NULL;
+	}
+	memcpy(ctx_copy, g_allowed_ctx_list, g_allowed_ctx_count * sizeof(*ctx_copy));
+
+	if (num_devs != NULL) {
+		*num_devs = allowed;
+	}
+
+	pthread_mutex_unlock(&g_allowed_ctx_mutex);
+	return ctx_copy;
+}
+
+struct ibv_context **
+spdk_rdma_get_devices(int *num_devs)
+{
+	if (rdma_allowlist_enabled()) {
+		return rdma_get_allowed_devices(num_devs);
+	}
+
+	return rdma_get_devices(num_devs);
+}
+
+void
+spdk_rdma_free_devices(struct ibv_context **contexts)
+{
+	if (contexts == NULL) {
+		return;
+	}
+
+	if (!rdma_allowlist_enabled()) {
+		rdma_free_devices(contexts);
+		return;
+	}
+
+	free(contexts);
+}
+
+static void
+rdma_allowed_ctx_cache_fini(void)
+{
+	int i;
+
+	pthread_mutex_lock(&g_allowed_ctx_mutex);
+	if (g_allowed_ctx_list != NULL) {
+		for (i = 0; g_allowed_ctx_list[i] != NULL; i++) {
+			ibv_close_device(g_allowed_ctx_list[i]);
+		}
+		free(g_allowed_ctx_list);
+		g_allowed_ctx_list = NULL;
+		g_allowed_ctx_count = 0;
+	}
+	pthread_mutex_unlock(&g_allowed_ctx_mutex);
+}
 
 static int
 rdma_mem_notify(void *cb_ctx, struct spdk_mem_map *map,
@@ -422,17 +690,17 @@ rdma_sync_dev_list(void)
 	int num_devs = 0;
 
 	/*
-	 * rdma_get_devices() returns a NULL terminated array of opened RDMA devices,
+	 * spdk_rdma_get_devices() returns a NULL terminated array of opened RDMA devices,
 	 * and sets num_devs to the number of the returned devices.
 	 */
-	new_ctx_list = rdma_get_devices(&num_devs);
+	new_ctx_list = spdk_rdma_get_devices(&num_devs);
 	if (new_ctx_list == NULL) {
 		SPDK_ERRLOG("rdma_get_devices() failed: %s (%d)\n", spdk_strerror(errno), errno);
 		return -ENODEV;
 	}
 
 	if (num_devs == 0) {
-		rdma_free_devices(new_ctx_list);
+		spdk_rdma_free_devices(new_ctx_list);
 		SPDK_ERRLOG("Returned RDMA device array was empty\n");
 		return -ENODEV;
 	}
@@ -492,7 +760,7 @@ rdma_sync_dev_list(void)
 	}
 
 	/* Free the old array. */
-	rdma_free_devices(g_ctx_list);
+	spdk_rdma_free_devices(g_ctx_list);
 
 exit:
 	/*
@@ -567,7 +835,9 @@ _rdma_fini(void)
 	}
 
 	if (g_ctx_list != NULL) {
-		rdma_free_devices(g_ctx_list);
+		spdk_rdma_free_devices(g_ctx_list);
 		g_ctx_list = NULL;
 	}
+
+	rdma_allowed_ctx_cache_fini();
 }

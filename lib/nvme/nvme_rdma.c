@@ -2190,7 +2190,7 @@ nvme_rdma_ctrlr_construct(const struct spdk_nvme_transport_id *trid,
 		rctrlr->ctrlr.opts.transport_ack_timeout = NVME_RDMA_CTRLR_MAX_TRANSPORT_ACK_TIMEOUT;
 	}
 
-	contexts = rdma_get_devices(NULL);
+	contexts = spdk_rdma_get_devices(NULL);
 	if (contexts == NULL) {
 		SPDK_ERRLOG("rdma_get_devices() failed: %s (%d)\n", spdk_strerror(errno), errno);
 		spdk_free(rctrlr);
@@ -2204,7 +2204,7 @@ nvme_rdma_ctrlr_construct(const struct spdk_nvme_transport_id *trid,
 		rc = ibv_query_device(contexts[i], &dev_attr);
 		if (rc < 0) {
 			SPDK_ERRLOG("Failed to query RDMA device attributes.\n");
-			rdma_free_devices(contexts);
+			spdk_rdma_free_devices(contexts);
 			spdk_free(rctrlr);
 			return NULL;
 		}
@@ -2212,7 +2212,7 @@ nvme_rdma_ctrlr_construct(const struct spdk_nvme_transport_id *trid,
 		i++;
 	}
 
-	rdma_free_devices(contexts);
+	spdk_rdma_free_devices(contexts);
 
 	rc = nvme_ctrlr_construct(&rctrlr->ctrlr);
 	if (rc != 0) {

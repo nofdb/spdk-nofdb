@@ -2764,7 +2764,7 @@ nvmf_rdma_create(struct spdk_nvmf_transport_opts *opts)
 		return NULL;
 	}
 
-	contexts = rdma_get_devices(NULL);
+	contexts = spdk_rdma_get_devices(NULL);
 	if (contexts == NULL) {
 		SPDK_ERRLOG("rdma_get_devices() failed: %s (%d)\n", spdk_strerror(errno), errno);
 		nvmf_rdma_destroy(&rtransport->transport, NULL, NULL);
@@ -2782,7 +2782,7 @@ nvmf_rdma_create(struct spdk_nvmf_transport_opts *opts)
 		max_device_sge = spdk_min(max_device_sge, device->attr.max_sge);
 		device->is_ready = true;
 	}
-	rdma_free_devices(contexts);
+	spdk_rdma_free_devices(contexts);
 
 	if (opts->io_unit_size * max_device_sge < opts->max_io_size) {
 		/* divide and round up. */
@@ -3260,6 +3260,9 @@ nvmf_rdma_rescan_devices(struct spdk_nvmf_rdma_transport *rtransport)
 	 * verbs is available before we call rdma_get_devices. */
 	if (num_dev >= 0) {
 		for (i = 0; i < num_dev; i++) {
+			if (!spdk_rdma_device_is_allowed(ibv_device_list[i])) {
+				continue;
+			}
 			tmp_verbs = ibv_open_device(ibv_device_list[i]);
 			if (!tmp_verbs) {
 				SPDK_WARNLOG("Failed to init ibv device %p, err %d. Skip rescan.\n", ibv_device_list[i], errno);
@@ -3278,7 +3281,7 @@ nvmf_rdma_rescan_devices(struct spdk_nvmf_rdma_transport *rtransport)
 		}
 	}
 
-	contexts = rdma_get_devices(NULL);
+	contexts = spdk_rdma_get_devices(NULL);
 
 	for (i = 0; contexts && contexts[i] != NULL; i++) {
 		new_create |= nvmf_rdma_check_devices_context(rtransport, contexts[i]);
@@ -3290,7 +3293,7 @@ nvmf_rdma_rescan_devices(struct spdk_nvmf_rdma_transport *rtransport)
 	}
 
 	if (contexts) {
-		rdma_free_devices(contexts);
+		spdk_rdma_free_devices(contexts);
 	}
 
 	return new_create;

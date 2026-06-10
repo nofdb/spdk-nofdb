@@ -20,6 +20,9 @@
 	spdk_rdma_qp_flush_recv_wrs;
 	spdk_rdma_get_pd;
 	spdk_rdma_put_pd;
+	spdk_rdma_device_is_allowed;
+	spdk_rdma_get_devices;
+	spdk_rdma_free_devices;
 
 	local: *;
 };
