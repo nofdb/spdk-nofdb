@@ -34,9 +34,6 @@ struct spdk_rdma_mem_map {
 static pthread_mutex_t g_dev_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct ibv_context **g_ctx_list = NULL;
 static TAILQ_HEAD(, spdk_rdma_device) g_dev_list = TAILQ_HEAD_INITIALIZER(g_dev_list);
-static pthread_mutex_t g_allowed_ctx_mutex = PTHREAD_MUTEX_INITIALIZER;
-static struct ibv_context **g_allowed_ctx_list = NULL;
-static int g_allowed_ctx_count = 0;
 
 static LIST_HEAD(, spdk_rdma_mem_map) g_rdma_mr_maps = LIST_HEAD_INITIALIZER(&g_rdma_mr_maps);
 static pthread_mutex_t g_rdma_mr_maps_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -170,67 +167,37 @@ spdk_rdma_device_is_allowed(struct ibv_device *device)
 static struct ibv_context **
 rdma_get_allowed_devices(int *num_devs)
 {
-	struct ibv_device **devices;
+	struct ibv_context **all_contexts;
 	struct ibv_context **contexts;
-	struct ibv_context **ctx_copy;
-	int num_devices = 0;
+	int num_all_contexts = 0;
 	int allowed = 0;
 	int i;
 	const char *allowed_bdfs;
 	const char *allowed_devices;
 
-	pthread_mutex_lock(&g_allowed_ctx_mutex);
-	if (g_allowed_ctx_list != NULL) {
-		ctx_copy = calloc(g_allowed_ctx_count + 1, sizeof(*ctx_copy));
-		if (ctx_copy == NULL) {
-			pthread_mutex_unlock(&g_allowed_ctx_mutex);
-			errno = ENOMEM;
-			return NULL;
-		}
-		memcpy(ctx_copy, g_allowed_ctx_list, g_allowed_ctx_count * sizeof(*ctx_copy));
-		if (num_devs != NULL) {
-			*num_devs = g_allowed_ctx_count;
-		}
-		pthread_mutex_unlock(&g_allowed_ctx_mutex);
-		return ctx_copy;
-	}
-
-	devices = ibv_get_device_list(&num_devices);
-	if (devices == NULL) {
-		SPDK_ERRLOG("ibv_get_device_list() failed: %s (%d)\n", spdk_strerror(errno), errno);
-		pthread_mutex_unlock(&g_allowed_ctx_mutex);
+	all_contexts = rdma_get_devices(&num_all_contexts);
+	if (all_contexts == NULL) {
+		SPDK_ERRLOG("rdma_get_devices() failed: %s (%d)\n", spdk_strerror(errno), errno);
 		return NULL;
 	}
 
-	contexts = calloc(num_devices + 1, sizeof(*contexts));
+	contexts = calloc(num_all_contexts + 1, sizeof(*contexts));
 	if (contexts == NULL) {
-		ibv_free_device_list(devices);
-		pthread_mutex_unlock(&g_allowed_ctx_mutex);
+		rdma_free_devices(all_contexts);
 		errno = ENOMEM;
 		return NULL;
 	}
 
-	for (i = 0; i < num_devices; i++) {
-		if (!spdk_rdma_device_is_allowed(devices[i])) {
+	for (i = 0; all_contexts[i] != NULL; i++) {
+		if (!spdk_rdma_device_is_allowed(all_contexts[i]->device)) {
 			continue;
 		}
 
-		contexts[allowed] = ibv_open_device(devices[i]);
-		if (contexts[allowed] == NULL) {
-			SPDK_ERRLOG("ibv_open_device(%s) failed: %s (%d)\n",
-				    ibv_get_device_name(devices[i]), spdk_strerror(errno), errno);
-			for (i = 0; contexts[i] != NULL; i++) {
-				ibv_close_device(contexts[i]);
-			}
-			free(contexts);
-			ibv_free_device_list(devices);
-			pthread_mutex_unlock(&g_allowed_ctx_mutex);
-			return NULL;
-		}
+		contexts[allowed] = all_contexts[i];
 		allowed++;
 	}
 
-	ibv_free_device_list(devices);
+	rdma_free_devices(all_contexts);
 
 	if (allowed == 0) {
 		allowed_bdfs = getenv(SPDK_RDMA_ALLOWED_BDFS_ENV);
@@ -239,28 +206,15 @@ rdma_get_allowed_devices(int *num_devs)
 			    SPDK_RDMA_ALLOWED_BDFS_ENV, allowed_bdfs ? allowed_bdfs : "",
 			    SPDK_RDMA_ALLOWED_DEVICES_ENV, allowed_devices ? allowed_devices : "");
 		free(contexts);
-		pthread_mutex_unlock(&g_allowed_ctx_mutex);
 		errno = ENODEV;
 		return NULL;
 	}
-
-	g_allowed_ctx_list = contexts;
-	g_allowed_ctx_count = allowed;
-
-	ctx_copy = calloc(g_allowed_ctx_count + 1, sizeof(*ctx_copy));
-	if (ctx_copy == NULL) {
-		pthread_mutex_unlock(&g_allowed_ctx_mutex);
-		errno = ENOMEM;
-		return NULL;
-	}
-	memcpy(ctx_copy, g_allowed_ctx_list, g_allowed_ctx_count * sizeof(*ctx_copy));
 
 	if (num_devs != NULL) {
 		*num_devs = allowed;
 	}
 
-	pthread_mutex_unlock(&g_allowed_ctx_mutex);
-	return ctx_copy;
+	return contexts;
 }
 
 struct ibv_context **
@@ -286,23 +240,6 @@ spdk_rdma_free_devices(struct ibv_context **contexts)
 	}
 
 	free(contexts);
-}
-
-static void
-rdma_allowed_ctx_cache_fini(void)
-{
-	int i;
-
-	pthread_mutex_lock(&g_allowed_ctx_mutex);
-	if (g_allowed_ctx_list != NULL) {
-		for (i = 0; g_allowed_ctx_list[i] != NULL; i++) {
-			ibv_close_device(g_allowed_ctx_list[i]);
-		}
-		free(g_allowed_ctx_list);
-		g_allowed_ctx_list = NULL;
-		g_allowed_ctx_count = 0;
-	}
-	pthread_mutex_unlock(&g_allowed_ctx_mutex);
 }
 
 static int
@@ -838,6 +775,4 @@ _rdma_fini(void)
 		spdk_rdma_free_devices(g_ctx_list);
 		g_ctx_list = NULL;
 	}
-
-	rdma_allowed_ctx_cache_fini();
 }
