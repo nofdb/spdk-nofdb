@@ -424,6 +424,38 @@ if __name__ == "__main__":
     p.add_argument('name', help='malloc bdev name')
     p.set_defaults(func=bdev_malloc_delete)
 
+    def bdev_replicated_get_trace(args):
+        print_dict(rpc.bdev.bdev_replicated_get_trace(args.client, name=args.name))
+
+    p = subparsers.add_parser('bdev_replicated_get_trace',
+                              help='Get per-request trace events from a replicated bdev')
+    p.add_argument('name', help='replicated bdev name')
+    p.set_defaults(func=bdev_replicated_get_trace)
+
+    def bdev_replicated_get_monitor(args):
+        print_dict(rpc.bdev.bdev_replicated_get_monitor(args.client, name=args.name))
+
+    p = subparsers.add_parser('bdev_replicated_get_monitor',
+                              help='Get low-overhead attribution monitor counters from a replicated bdev')
+    p.add_argument('name', help='replicated bdev name')
+    p.set_defaults(func=bdev_replicated_get_monitor)
+
+    def bdev_replicated_reset_monitor(args):
+        print_dict(rpc.bdev.bdev_replicated_reset_monitor(args.client, name=args.name))
+
+    p = subparsers.add_parser('bdev_replicated_reset_monitor',
+                              help='Reset attribution monitor counters on a replicated bdev')
+    p.add_argument('name', help='replicated bdev name')
+    p.set_defaults(func=bdev_replicated_reset_monitor)
+
+    def bdev_replicated_reset_trace(args):
+        print_dict(rpc.bdev.bdev_replicated_reset_trace(args.client, name=args.name))
+
+    p = subparsers.add_parser('bdev_replicated_reset_trace',
+                              help='Reset per-request trace events on a replicated bdev')
+    p.add_argument('name', help='replicated bdev name')
+    p.set_defaults(func=bdev_replicated_reset_trace)
+
     def bdev_null_create(args):
         num_blocks = (args.total_size * 1024 * 1024) // args.block_size
         if args.dif_type and not args.md_size:

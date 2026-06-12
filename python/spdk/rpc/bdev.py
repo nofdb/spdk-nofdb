@@ -334,6 +334,46 @@ def bdev_malloc_delete(client, name):
     return client.call('bdev_malloc_delete', params)
 
 
+def bdev_replicated_get_trace(client, name):
+    """Get per-request trace events from a replicated bdev.
+
+    Args:
+        name: name of replicated bdev
+    """
+    params = {'name': name}
+    return client.call('bdev_replicated_get_trace', params)
+
+
+def bdev_replicated_get_monitor(client, name):
+    """Get low-overhead attribution monitor counters from a replicated bdev.
+
+    Args:
+        name: name of replicated bdev
+    """
+    params = {'name': name}
+    return client.call('bdev_replicated_get_monitor', params)
+
+
+def bdev_replicated_reset_monitor(client, name):
+    """Reset attribution monitor counters on a replicated bdev.
+
+    Args:
+        name: name of replicated bdev
+    """
+    params = {'name': name}
+    return client.call('bdev_replicated_reset_monitor', params)
+
+
+def bdev_replicated_reset_trace(client, name):
+    """Reset per-request trace events on a replicated bdev.
+
+    Args:
+        name: name of replicated bdev
+    """
+    params = {'name': name}
+    return client.call('bdev_replicated_reset_trace', params)
+
+
 def bdev_null_create(client, num_blocks, block_size, name, physical_block_size=None, uuid=None, md_size=None,
                      dif_type=None, dif_is_head_of_md=None):
     """Construct a null block device.

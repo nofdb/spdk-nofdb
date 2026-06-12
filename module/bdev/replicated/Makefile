@@ -23,6 +23,8 @@ CXX_SRCS = \
 	replicated_bdev_spdk_device.cpp \
 	replicated_bdev_spdk_io.cpp \
 	replicated_bdev_spdk_metrics.cpp \
+	replicated_bdev_spdk_monitor.cpp \
+	replicated_bdev_spdk_trace.cpp \
 	replicated_bdev_spdk_module.cpp \
 	replicated_bdev_rpc.cpp
 
