@@ -57,6 +57,15 @@ private:
 thread_local SpdkThreadCtx g_sync_args;
 
 static void
+clear_channel(void)
+{
+	if (g_sync_args.channel) {
+		spdk_fs_free_thread_ctx(g_sync_args.channel);
+		g_sync_args.channel = NULL;
+	}
+}
+
+static void
 set_channel()
 {
 	if (g_fs != NULL && g_sync_args.channel == NULL) {
@@ -608,9 +617,7 @@ public:
 void SpdkInitializeThread(void)
 {
 	if (g_fs != NULL) {
-		if (g_sync_args.channel) {
-			spdk_fs_free_thread_ctx(g_sync_args.channel);
-		}
+		clear_channel();
 		g_sync_args.channel = spdk_fs_alloc_thread_ctx(g_fs);
 	}
 }
@@ -723,6 +730,7 @@ SpdkEnv::SpdkEnv(Env *base_env, const std::string &dir, const std::string &conf,
 
 SpdkEnv::~SpdkEnv()
 {
+	clear_channel();
 	spdk_app_start_shutdown();
 	pthread_join(mSpdkTid, NULL);
 }

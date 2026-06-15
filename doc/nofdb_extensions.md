@@ -184,8 +184,11 @@ file objects and abort the process with a `double free or corruption` error.
 ### Behavior Change
 
 This fork removes the destructor-side file-closing workaround from the
-RocksDB BlobFS Env. File lifetime is left to RocksDB's normal close path while
-the Env destructor only starts SPDK app shutdown and joins the SPDK thread.
+RocksDB BlobFS Env. File lifetime is left to RocksDB's normal close path.
+Before starting SPDK app shutdown, the Env destructor also releases the current
+thread's BlobFS thread context explicitly. This keeps the main-thread BlobFS
+channel lifetime ahead of `spdk_fs_unload()` instead of leaving it to
+thread-local destruction after the filesystem teardown path has started.
 
 There is no user-visible configuration change. The fix preserves stock usage
 for applications that close RocksDB before destroying the Env, which is the
@@ -195,7 +198,7 @@ required pattern for NoFDB revision baselines.
 
 | File | Role |
 | --- | --- |
-| `lib/rocksdb/env_spdk.cc` | Removes unconditional BlobFS file iteration/close from `SpdkEnv::~SpdkEnv()`. |
+| `lib/rocksdb/env_spdk.cc` | Removes unconditional BlobFS file iteration/close from `SpdkEnv::~SpdkEnv()` and releases the current thread BlobFS context before SPDK app shutdown. |
 
 ## Local Artifact Policy
 
