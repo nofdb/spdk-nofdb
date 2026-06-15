@@ -14,6 +14,7 @@ These extensions were added for the NoFDB paper revision task.
 | RDMA HCA allowlist | `7729212` | `101851011281 <10185101281@stu.ecnu.edu.cn>` | Add allowlist helpers and route SPDK RDMA discovery through them. |
 | RDMA HCA allowlist refinement | `bf41bae` | `101851011281 <10185101281@stu.ecnu.edu.cn>` | Use RDMA CM contexts for allowlist filtering so skipped HCAs are not reopened by a separate verbs path. |
 | Replicated bdev shim | `6154540` | `101851011281 <10185101281@stu.ecnu.edu.cn>` | Build the NoFDB revision replicated-bdev baseline into SPDK's bdev/fio path. |
+| BlobFS RocksDB Env shutdown | `68f59a6` | `101851011281 <10185101281@stu.ecnu.edu.cn>` | Avoid double-closing BlobFS files during RocksDB Env teardown in revision BlobFS/YCSB baselines. |
 
 The external experiment-management record for these changes lives in the NoFDB
 main repository under `doc/revision/`. This file is the internal SPDK-fork
@@ -168,6 +169,33 @@ Delete example:
 
 The NoFDB revision tests create each child bdev through NVMe-oF/RDMA first and
 then create the replicated bdev on top of those child bdevs.
+
+## BlobFS RocksDB Env Shutdown
+
+### Problem
+
+The imported SPDK 24.05 `lib/rocksdb/env_spdk.cc` destructor included a test
+workaround that iterated every BlobFS file and called `spdk_file_close()` during
+Env teardown. The NoFDB revision BlobFS/YCSB baseline closes RocksDB before the
+Env is destroyed, so RocksDB has already released its open files. On larger
+load-only runs this extra destructor pass can close already released BlobFS
+file objects and abort the process with a `double free or corruption` error.
+
+### Behavior Change
+
+This fork removes the destructor-side file-closing workaround from the
+RocksDB BlobFS Env. File lifetime is left to RocksDB's normal close path while
+the Env destructor only starts SPDK app shutdown and joins the SPDK thread.
+
+There is no user-visible configuration change. The fix preserves stock usage
+for applications that close RocksDB before destroying the Env, which is the
+required pattern for NoFDB revision baselines.
+
+### Code Scope
+
+| File | Role |
+| --- | --- |
+| `lib/rocksdb/env_spdk.cc` | Removes unconditional BlobFS file iteration/close from `SpdkEnv::~SpdkEnv()`. |
 
 ## Local Artifact Policy
 
