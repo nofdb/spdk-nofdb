@@ -14,7 +14,7 @@ These extensions were added for the NoFDB paper revision task.
 | RDMA HCA allowlist | `7729212` | `101851011281 <10185101281@stu.ecnu.edu.cn>` | Add allowlist helpers and route SPDK RDMA discovery through them. |
 | RDMA HCA allowlist refinement | `bf41bae` | `101851011281 <10185101281@stu.ecnu.edu.cn>` | Use RDMA CM contexts for allowlist filtering so skipped HCAs are not reopened by a separate verbs path. |
 | Replicated bdev shim | `6154540` | `101851011281 <10185101281@stu.ecnu.edu.cn>` | Build the NoFDB revision replicated-bdev baseline into SPDK's bdev/fio path. |
-| BlobFS RocksDB Env shutdown | `68f59a6` | `101851011281 <10185101281@stu.ecnu.edu.cn>` | Avoid double-closing BlobFS files during RocksDB Env teardown in revision BlobFS/YCSB baselines. |
+| BlobFS RocksDB Env shutdown | `360b05f` | `101851011281 <10185101281@stu.ecnu.edu.cn>` | Avoid double-closing BlobFS files during RocksDB Env teardown in revision BlobFS/YCSB baselines. |
 
 The external experiment-management record for these changes lives in the NoFDB
 main repository under `doc/revision/`. This file is the internal SPDK-fork
