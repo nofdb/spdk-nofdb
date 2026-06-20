@@ -40,6 +40,10 @@
 	spdk_file_write_async;
 	spdk_file_read_async;
 	spdk_file_sync_async;
+	spdk_blobfs_sync_monitor_reset;
+	spdk_blobfs_sync_monitor_get_ticks_hz;
+	spdk_blobfs_sync_monitor_get_stat_count;
+	spdk_blobfs_sync_monitor_get_stats;
 
 	local: *;
 };

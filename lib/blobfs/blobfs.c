@@ -38,6 +38,119 @@ static struct spdk_thread *g_cache_pool_thread;
 static int g_fs_count = 0;
 static pthread_mutex_t g_cache_init_lock = PTHREAD_MUTEX_INITIALIZER;
 
+struct blobfs_sync_monitor_counter {
+	uint64_t ops;
+	uint64_t failed_ops;
+	uint64_t bytes;
+	uint64_t total_ticks;
+	uint64_t min_ticks;
+	uint64_t max_ticks;
+};
+
+static struct blobfs_sync_monitor_counter g_sync_monitor[SPDK_BLOBFS_SYNC_MONITOR_OP_COUNT];
+
+static const char *g_sync_monitor_names[SPDK_BLOBFS_SYNC_MONITOR_OP_COUNT] = {
+	"sync_total",
+	"sync_fast_path",
+	"data_flush",
+	"metadata_sync",
+	"flush_barrier",
+};
+
+static void
+blobfs_sync_monitor_update_min(uint64_t *target, uint64_t value)
+{
+	uint64_t current = __atomic_load_n(target, __ATOMIC_RELAXED);
+
+	while (value < current &&
+	       !__atomic_compare_exchange_n(target, &current, value, true,
+					    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+	}
+}
+
+static void
+blobfs_sync_monitor_update_max(uint64_t *target, uint64_t value)
+{
+	uint64_t current = __atomic_load_n(target, __ATOMIC_RELAXED);
+
+	while (value > current &&
+	       !__atomic_compare_exchange_n(target, &current, value, true,
+					    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+	}
+}
+
+static void
+blobfs_sync_monitor_record(enum spdk_blobfs_sync_monitor_op op, uint64_t ticks,
+			   uint64_t bytes, bool ok)
+{
+	struct blobfs_sync_monitor_counter *counter;
+
+	if (op >= SPDK_BLOBFS_SYNC_MONITOR_OP_COUNT) {
+		return;
+	}
+
+	counter = &g_sync_monitor[op];
+	__atomic_fetch_add(&counter->ops, 1, __ATOMIC_RELAXED);
+	if (!ok) {
+		__atomic_fetch_add(&counter->failed_ops, 1, __ATOMIC_RELAXED);
+	}
+	__atomic_fetch_add(&counter->bytes, bytes, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&counter->total_ticks, ticks, __ATOMIC_RELAXED);
+	blobfs_sync_monitor_update_min(&counter->min_ticks, ticks);
+	blobfs_sync_monitor_update_max(&counter->max_ticks, ticks);
+}
+
+void
+spdk_blobfs_sync_monitor_reset(void)
+{
+	size_t i;
+
+	for (i = 0; i < SPDK_COUNTOF(g_sync_monitor); i++) {
+		__atomic_store_n(&g_sync_monitor[i].ops, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&g_sync_monitor[i].failed_ops, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&g_sync_monitor[i].bytes, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&g_sync_monitor[i].total_ticks, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&g_sync_monitor[i].min_ticks, UINT64_MAX, __ATOMIC_RELAXED);
+		__atomic_store_n(&g_sync_monitor[i].max_ticks, 0, __ATOMIC_RELAXED);
+	}
+}
+
+uint64_t
+spdk_blobfs_sync_monitor_get_ticks_hz(void)
+{
+	return spdk_get_ticks_hz();
+}
+
+size_t
+spdk_blobfs_sync_monitor_get_stat_count(void)
+{
+	return SPDK_BLOBFS_SYNC_MONITOR_OP_COUNT;
+}
+
+void
+spdk_blobfs_sync_monitor_get_stats(struct spdk_blobfs_sync_monitor_stat *stats, size_t count)
+{
+	size_t i;
+
+	if (stats == NULL) {
+		return;
+	}
+
+	for (i = 0; i < count && i < SPDK_COUNTOF(g_sync_monitor); i++) {
+		uint64_t ops = __atomic_load_n(&g_sync_monitor[i].ops, __ATOMIC_RELAXED);
+		uint64_t min_ticks = __atomic_load_n(&g_sync_monitor[i].min_ticks, __ATOMIC_RELAXED);
+
+		stats[i].op = (enum spdk_blobfs_sync_monitor_op)i;
+		stats[i].name = g_sync_monitor_names[i];
+		stats[i].ops = ops;
+		stats[i].failed_ops = __atomic_load_n(&g_sync_monitor[i].failed_ops, __ATOMIC_RELAXED);
+		stats[i].bytes = __atomic_load_n(&g_sync_monitor[i].bytes, __ATOMIC_RELAXED);
+		stats[i].total_ticks = __atomic_load_n(&g_sync_monitor[i].total_ticks, __ATOMIC_RELAXED);
+		stats[i].min_ticks = ops == 0 || min_ticks == UINT64_MAX ? 0 : min_ticks;
+		stats[i].max_ticks = __atomic_load_n(&g_sync_monitor[i].max_ticks, __ATOMIC_RELAXED);
+	}
+}
+
 SPDK_TRACE_REGISTER_FN(blobfs_trace, "blobfs", TRACE_GROUP_BLOBFS)
 {
 	struct spdk_trace_tpoint_opts opts[] = {
@@ -179,6 +292,7 @@ struct spdk_fs_cb_args {
 		struct {
 			struct cache_buffer	*cache_buffer;
 			uint64_t		length;
+			uint64_t		monitor_start_ticks;
 		} flush;
 		struct {
 			struct cache_buffer	*cache_buffer;
@@ -190,6 +304,8 @@ struct spdk_fs_cb_args {
 			uint64_t			offset;
 			TAILQ_ENTRY(spdk_fs_request)	tailq;
 			bool				xattr_in_progress;
+			uint64_t			monitor_start_ticks;
+			uint64_t			monitor_metadata_start_ticks;
 			/* length written to the xattr for this file - this should
 			 * always be the same as the offset if only one thread is
 			 * writing to the file, but could differ if multiple threads
@@ -2172,9 +2288,15 @@ __file_cache_finish_sync(void *ctx, int bserrno)
 	struct spdk_file *file;
 	struct spdk_fs_request *sync_req = ctx;
 	struct spdk_fs_cb_args *sync_args;
+	uint64_t now;
+	uint64_t metadata_start;
+	uint64_t sync_start;
 
 	sync_args = &sync_req->args;
 	file = sync_args->file;
+	now = spdk_get_ticks();
+	metadata_start = sync_args->op.sync.monitor_metadata_start_ticks;
+	sync_start = sync_args->op.sync.monitor_start_ticks;
 	pthread_spin_lock(&file->lock);
 	file->length_xattr = sync_args->op.sync.length;
 	assert(sync_args->op.sync.offset <= file->length_flushed);
@@ -2184,6 +2306,15 @@ __file_cache_finish_sync(void *ctx, int bserrno)
 	TAILQ_REMOVE(&file->sync_requests, sync_req, args.op.sync.tailq);
 	pthread_spin_unlock(&file->lock);
 
+	if (metadata_start != 0 && now >= metadata_start) {
+		blobfs_sync_monitor_record(SPDK_BLOBFS_SYNC_MONITOR_METADATA_SYNC,
+					   now - metadata_start, 0, bserrno == 0);
+	}
+	if (sync_start != 0 && now >= sync_start) {
+		blobfs_sync_monitor_record(SPDK_BLOBFS_SYNC_MONITOR_SYNC_TOTAL,
+					   now - sync_start, sync_args->op.sync.offset,
+					   bserrno == 0);
+	}
 	sync_args->fn.file_op(sync_args->arg, bserrno);
 
 	free_fs_request(sync_req);
@@ -2213,6 +2344,7 @@ __check_sync_reqs(struct spdk_file *file)
 		pthread_spin_unlock(&file->lock);
 		spdk_trace_record(TRACE_BLOBFS_XATTR_START, 0, file->length_flushed,
 				  0, file->name);
+		sync_req->args.op.sync.monitor_metadata_start_ticks = spdk_get_ticks();
 		spdk_blob_sync_md(file->blob, __file_cache_finish_sync, sync_req);
 	} else {
 		pthread_spin_unlock(&file->lock);
@@ -2228,6 +2360,15 @@ __file_flush_done(void *ctx, int bserrno)
 	struct cache_buffer *next = args->op.flush.cache_buffer;
 
 	BLOBFS_TRACE(file, "length=%jx\n", args->op.flush.length);
+	if (args->op.flush.monitor_start_ticks != 0) {
+		uint64_t now = spdk_get_ticks();
+
+		if (now >= args->op.flush.monitor_start_ticks) {
+			blobfs_sync_monitor_record(SPDK_BLOBFS_SYNC_MONITOR_DATA_FLUSH,
+						   now - args->op.flush.monitor_start_ticks,
+						   args->op.flush.length, bserrno == 0);
+		}
+	}
 
 	pthread_spin_lock(&file->lock);
 	next->in_progress = false;
@@ -2312,6 +2453,7 @@ __file_flush(void *ctx)
 	}
 	args->op.flush.length = length;
 	args->op.flush.cache_buffer = next;
+	args->op.flush.monitor_start_ticks = spdk_get_ticks();
 
 	__get_page_parameters(file, offset, length, &start_lba, &lba_size, &num_lba);
 
@@ -2710,13 +2852,19 @@ _file_sync(struct spdk_file *file, struct spdk_fs_channel *channel,
 	struct spdk_fs_request *flush_req;
 	struct spdk_fs_cb_args *sync_args;
 	struct spdk_fs_cb_args *flush_args;
+	uint64_t sync_start_ticks;
 
 	BLOBFS_TRACE(file, "offset=%jx\n", file->append_pos);
+	sync_start_ticks = spdk_get_ticks();
 
 	pthread_spin_lock(&file->lock);
 	if (file->append_pos <= file->length_xattr) {
 		BLOBFS_TRACE(file, "done - file already synced\n");
 		pthread_spin_unlock(&file->lock);
+		blobfs_sync_monitor_record(SPDK_BLOBFS_SYNC_MONITOR_SYNC_FAST_PATH,
+					   spdk_get_ticks() - sync_start_ticks, 0, true);
+		blobfs_sync_monitor_record(SPDK_BLOBFS_SYNC_MONITOR_SYNC_TOTAL,
+					   spdk_get_ticks() - sync_start_ticks, 0, true);
 		cb_fn(cb_arg, 0);
 		return;
 	}
@@ -2745,6 +2893,8 @@ _file_sync(struct spdk_file *file, struct spdk_fs_channel *channel,
 	sync_args->arg = cb_arg;
 	sync_args->op.sync.offset = file->append_pos;
 	sync_args->op.sync.xattr_in_progress = false;
+	sync_args->op.sync.monitor_start_ticks = sync_start_ticks;
+	sync_args->op.sync.monitor_metadata_start_ticks = 0;
 	TAILQ_INSERT_TAIL(&file->sync_requests, sync_req, args.op.sync.tailq);
 	pthread_spin_unlock(&file->lock);
 

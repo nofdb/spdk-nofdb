@@ -15,6 +15,7 @@ These extensions were added for the NoFDB paper revision task.
 | RDMA HCA allowlist refinement | `bf41bae` | `101851011281 <10185101281@stu.ecnu.edu.cn>` | Use RDMA CM contexts for allowlist filtering so skipped HCAs are not reopened by a separate verbs path. |
 | Replicated bdev shim | `6154540` | `101851011281 <10185101281@stu.ecnu.edu.cn>` | Build the NoFDB revision replicated-bdev baseline into SPDK's bdev/fio path. |
 | BlobFS RocksDB Env shutdown | `360b05f` | `101851011281 <10185101281@stu.ecnu.edu.cn>` | Avoid double-closing BlobFS files during RocksDB Env teardown in revision BlobFS/YCSB baselines. |
+| BlobFS sync monitor | `pending` | `101851011281 <10185101281@stu.ecnu.edu.cn>` | Expose summary-only BlobFS WAL sync internal counters for NoFDB revision latency-breakdown diagnostics. |
 
 The external experiment-management record for these changes lives in the NoFDB
 main repository under `doc/revision/`. This file is the internal SPDK-fork
@@ -199,6 +200,58 @@ required pattern for NoFDB revision baselines.
 | File | Role |
 | --- | --- |
 | `lib/rocksdb/env_spdk.cc` | Removes unconditional BlobFS file iteration/close from `SpdkEnv::~SpdkEnv()` and releases the current thread BlobFS context before SPDK app shutdown. |
+
+## BlobFS Sync Monitor
+
+### Problem
+
+The NoFDB revision motivation experiment needs to explain the latency inside a
+RocksDB WAL sync when RocksDB runs on BlobFS over the replicated bdev baseline.
+The existing experiment monitor can see RocksDB Env-level `Sync()` latency and
+replicated-bdev aggregate I/O, but that is not enough to separate BlobFS data
+flush from BlobFS metadata sync. Using full SPDK traces would create large raw
+artifacts and is too expensive for repeated revision diagnostics.
+
+### Behavior Change
+
+This fork adds summary-only BlobFS sync counters. The counters are passive and
+do not change BlobFS I/O behavior. They are reset and exported by the NoFDB
+revision BlobFS/YCSB harness through the main repository's
+`src/storage/blobfs_rocksdb` monitor wrapper.
+
+The exported classes are:
+
+| Class | Meaning |
+| --- | --- |
+| `sync_total` | Wall-clock time from `_file_sync()` entry to the user callback. |
+| `sync_fast_path` | `_file_sync()` calls that found the file already synced. |
+| `data_flush` | Time spent in BlobFS cache-buffer flushes submitted through `spdk_blob_io_write()`. |
+| `metadata_sync` | Time spent syncing BlobFS/blobstore metadata after updating the file-length xattr. |
+| `flush_barrier` | Reserved for explicit lower-level flush/barrier accounting; currently remains zero unless such a path is added. |
+
+### User-visible Interface
+
+The new C API is:
+
+```c
+void spdk_blobfs_sync_monitor_reset(void);
+uint64_t spdk_blobfs_sync_monitor_get_ticks_hz(void);
+size_t spdk_blobfs_sync_monitor_get_stat_count(void);
+void spdk_blobfs_sync_monitor_get_stats(
+    struct spdk_blobfs_sync_monitor_stat *stats, size_t count);
+```
+
+The API is intended for NoFDB revision baselines. Normal SPDK users do not need
+to call it. The imported SPDK behavior is preserved unless the caller chooses
+to read these counters.
+
+### Code Scope
+
+| File | Role |
+| --- | --- |
+| `include/spdk/blobfs.h` | Declares the monitor stats and reset/snapshot API. |
+| `lib/blobfs/blobfs.c` | Records summary counters in `_file_sync()`, `__file_flush_done()`, and `__file_cache_finish_sync()`. |
+| `lib/blobfs/spdk_blobfs.map` | Exports the monitor API from the BlobFS library. |
 
 ## Local Artifact Policy
 

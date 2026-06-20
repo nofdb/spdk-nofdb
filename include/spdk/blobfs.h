@@ -25,6 +25,32 @@ struct spdk_filesystem;
 
 typedef struct spdk_file *spdk_fs_iter;
 
+enum spdk_blobfs_sync_monitor_op {
+	SPDK_BLOBFS_SYNC_MONITOR_SYNC_TOTAL = 0,
+	SPDK_BLOBFS_SYNC_MONITOR_SYNC_FAST_PATH,
+	SPDK_BLOBFS_SYNC_MONITOR_DATA_FLUSH,
+	SPDK_BLOBFS_SYNC_MONITOR_METADATA_SYNC,
+	SPDK_BLOBFS_SYNC_MONITOR_FLUSH_BARRIER,
+	SPDK_BLOBFS_SYNC_MONITOR_OP_COUNT,
+};
+
+struct spdk_blobfs_sync_monitor_stat {
+	enum spdk_blobfs_sync_monitor_op op;
+	const char *name;
+	uint64_t ops;
+	uint64_t failed_ops;
+	uint64_t bytes;
+	uint64_t total_ticks;
+	uint64_t min_ticks;
+	uint64_t max_ticks;
+};
+
+void spdk_blobfs_sync_monitor_reset(void);
+uint64_t spdk_blobfs_sync_monitor_get_ticks_hz(void);
+size_t spdk_blobfs_sync_monitor_get_stat_count(void);
+void spdk_blobfs_sync_monitor_get_stats(
+	struct spdk_blobfs_sync_monitor_stat *stats, size_t count);
+
 struct spdk_blobfs_opts {
 	uint32_t	cluster_sz;
 };
