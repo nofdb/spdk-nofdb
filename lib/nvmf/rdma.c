@@ -2492,6 +2492,8 @@ static int nvmf_rdma_accept(void *ctx);
 static bool nvmf_rdma_retry_listen_port(struct spdk_nvmf_rdma_transport *rtransport);
 static void destroy_ib_device(struct spdk_nvmf_rdma_transport *rtransport,
 			      struct spdk_nvmf_rdma_device *device);
+static bool nvmf_rdma_check_devices_context(struct spdk_nvmf_rdma_transport *rtransport,
+		struct ibv_context *context);
 
 static int
 create_ib_device(struct spdk_nvmf_rdma_transport *rtransport, struct ibv_context *context,
@@ -3019,6 +3021,17 @@ nvmf_rdma_listen(struct spdk_nvmf_transport *transport, const struct spdk_nvme_t
 			break;
 		}
 	}
+	if (!port->device && spdk_rdma_device_is_allowed(port->id->verbs->device)) {
+		SPDK_NOTICELOG("RDMA listen context %s(%p) was not pre-created; creating it from listener\n",
+			       ibv_get_device_name(port->id->verbs->device), port->id->verbs);
+		nvmf_rdma_check_devices_context(rtransport, port->id->verbs);
+		TAILQ_FOREACH(device, &rtransport->devices, link) {
+			if (device->context == port->id->verbs && device->is_ready) {
+				port->device = device;
+				break;
+			}
+		}
+	}
 	if (!port->device) {
 		SPDK_ERRLOG("Accepted a connection with verbs %p, but unable to find a corresponding device.\n",
 			    port->id->verbs);
@@ -3207,8 +3220,9 @@ nvmf_rdma_check_devices_context(struct spdk_nvmf_rdma_transport *rtransport,
 			SPDK_WARNLOG("Device %p has a invalid context %p\n", old_device, old_device->context);
 			old_device->need_destroy = true;
 			nvmf_rdma_handle_device_removal(rtransport, old_device);
+		} else {
+			return false;
 		}
-		return false;
 	}
 
 	rc = create_ib_device(rtransport, context, &new_device);
@@ -3226,9 +3240,7 @@ nvmf_rdma_check_devices_context(struct spdk_nvmf_rdma_transport *rtransport,
 		return false;
 	}
 
-	if (has_inflight) {
-		new_device->is_ready = true;
-	}
+	new_device->is_ready = true;
 
 	return true;
 }

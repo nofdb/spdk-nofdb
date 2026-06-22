@@ -167,37 +167,42 @@ spdk_rdma_device_is_allowed(struct ibv_device *device)
 static struct ibv_context **
 rdma_get_allowed_devices(int *num_devs)
 {
-	struct ibv_context **all_contexts;
 	struct ibv_context **contexts;
-	int num_all_contexts = 0;
+	struct ibv_device **devices;
+	int num_all_devices = 0;
 	int allowed = 0;
 	int i;
 	const char *allowed_bdfs;
 	const char *allowed_devices;
 
-	all_contexts = rdma_get_devices(&num_all_contexts);
-	if (all_contexts == NULL) {
-		SPDK_ERRLOG("rdma_get_devices() failed: %s (%d)\n", spdk_strerror(errno), errno);
+	devices = ibv_get_device_list(&num_all_devices);
+	if (devices == NULL) {
+		SPDK_ERRLOG("ibv_get_device_list() failed: %s (%d)\n", spdk_strerror(errno), errno);
 		return NULL;
 	}
 
-	contexts = calloc(num_all_contexts + 1, sizeof(*contexts));
+	contexts = calloc(num_all_devices + 1, sizeof(*contexts));
 	if (contexts == NULL) {
-		rdma_free_devices(all_contexts);
+		ibv_free_device_list(devices);
 		errno = ENOMEM;
 		return NULL;
 	}
 
-	for (i = 0; all_contexts[i] != NULL; i++) {
-		if (!spdk_rdma_device_is_allowed(all_contexts[i]->device)) {
+	for (i = 0; devices[i] != NULL; i++) {
+		if (!spdk_rdma_device_is_allowed(devices[i])) {
 			continue;
 		}
 
-		contexts[allowed] = all_contexts[i];
+		contexts[allowed] = ibv_open_device(devices[i]);
+		if (contexts[allowed] == NULL) {
+			SPDK_ERRLOG("Failed to open allowed RDMA device %s: %s (%d)\n",
+				    ibv_get_device_name(devices[i]), spdk_strerror(errno), errno);
+			continue;
+		}
 		allowed++;
 	}
 
-	rdma_free_devices(all_contexts);
+	ibv_free_device_list(devices);
 
 	if (allowed == 0) {
 		allowed_bdfs = getenv(SPDK_RDMA_ALLOWED_BDFS_ENV);

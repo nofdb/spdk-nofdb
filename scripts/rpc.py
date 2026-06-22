@@ -456,6 +456,14 @@ if __name__ == "__main__":
     p.add_argument('name', help='replicated bdev name')
     p.set_defaults(func=bdev_replicated_reset_trace)
 
+    def bdev_replicated_delete(args):
+        rpc.bdev.bdev_replicated_delete(args.client, name=args.name)
+
+    p = subparsers.add_parser('bdev_replicated_delete',
+                              help='Delete a replicated bdev')
+    p.add_argument('name', help='replicated bdev name')
+    p.set_defaults(func=bdev_replicated_delete)
+
     def bdev_null_create(args):
         num_blocks = (args.total_size * 1024 * 1024) // args.block_size
         if args.dif_type and not args.md_size:

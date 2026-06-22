@@ -4,6 +4,7 @@
  */
 
 #include "rocksdb/env.h"
+#include <cstdlib>
 #include <set>
 #include <iostream>
 #include <stdexcept>
@@ -713,6 +714,20 @@ SpdkEnv::SpdkEnv(Env *base_env, const std::string &dir, const std::string &conf,
 	opts->json_config_file = mConfig.c_str();
 	opts->shutdown_cb = rocksdb_shutdown;
 	opts->tpoint_group_mask = "0x80";
+	opts->iova_mode = getenv("NOFDB_SPDK_IOVA_MODE");
+	if (opts->iova_mode == NULL || opts->iova_mode[0] == '\0') {
+		opts->iova_mode = "va";
+	}
+	const char *shm_id_env = getenv("NOFDB_SPDK_SHM_ID");
+	if (shm_id_env != NULL && shm_id_env[0] != '\0') {
+		char *end = NULL;
+		long shm_id = strtol(shm_id_env, &end, 10);
+		if (end != shm_id_env && *end == '\0' && shm_id >= 0) {
+			opts->shm_id = static_cast<int>(shm_id);
+		} else {
+			std::cerr << "Ignoring invalid NOFDB_SPDK_SHM_ID=" << shm_id_env << std::endl;
+		}
+	}
 
 	spdk_fs_set_cache_size(cache_size_in_mb);
 	g_bdev_name = mBdev;

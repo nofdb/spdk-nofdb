@@ -374,6 +374,16 @@ def bdev_replicated_reset_trace(client, name):
     return client.call('bdev_replicated_reset_trace', params)
 
 
+def bdev_replicated_delete(client, name):
+    """Delete a replicated bdev.
+
+    Args:
+        name: name of replicated bdev
+    """
+    params = {'name': name}
+    return client.call('bdev_replicated_delete', params)
+
+
 def bdev_null_create(client, num_blocks, block_size, name, physical_block_size=None, uuid=None, md_size=None,
                      dif_type=None, dif_is_head_of_md=None):
     """Construct a null block device.
