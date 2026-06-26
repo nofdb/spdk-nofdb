@@ -198,10 +198,21 @@ void WriteTraceSnapshot(struct spdk_json_write_ctx* w,
   spdk_json_write_named_uint64(w, "dropped_events", snapshot.dropped_events);
   spdk_json_write_named_uint64(w, "next_trace_id", snapshot.next_trace_id);
   spdk_json_write_named_uint64(w, "ticks_hz", snapshot.ticks_hz);
+  spdk_json_write_named_uint64(
+      w, "external_context_set_count", snapshot.external_context_set_count);
+  spdk_json_write_named_uint64(w, "external_context_thread_hit_count",
+                               snapshot.external_context_thread_hit_count);
+  spdk_json_write_named_uint64(w, "external_context_process_hit_count",
+                               snapshot.external_context_process_hit_count);
+  spdk_json_write_named_uint64(
+      w, "external_context_empty_count", snapshot.external_context_empty_count);
   spdk_json_write_named_array_begin(w, "events");
   for (const auto& event : snapshot.events) {
     spdk_json_write_object_begin(w);
     spdk_json_write_named_uint64(w, "trace_id", event.trace_id);
+    spdk_json_write_named_uint64(w, "request_op_id", event.request_op_id);
+    spdk_json_write_named_string(w, "request_trace_id",
+                                 event.request_trace_id.c_str());
     spdk_json_write_named_string(
         w, "event", replicated_bdev::TraceEventKindName(event.event));
     spdk_json_write_named_string(

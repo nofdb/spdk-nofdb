@@ -11,17 +11,24 @@
 #include "spdk/string.h"
 #include "spdk/thread.h"
 #include "spdk/bdev.h"
+#include "spdk/json.h"
 #include "spdk/rpc.h"
 #include "spdk/nvmf.h"
 #include "spdk/likely.h"
+#include "spdk/trace.h"
 #include "spdk/util.h"
 
 #include "spdk_internal/event.h"
 
 #define NVMF_DEFAULT_SUBSYSTEMS		32
-#define NVMF_GETOPT_STRING "g:i:m:n:p:r:s:u:h"
+#define NVMF_GETOPT_STRING "e:g:i:m:n:p:r:s:u:h"
 
 static const char *g_rpc_addr = SPDK_DEFAULT_RPC_ADDR;
+static const char *g_trace_tpoint_groups = NULL;
+static uint64_t g_trace_num_entries = 0;
+static int g_trace_shm_id = -1;
+static bool g_trace_defer_init = false;
+static bool g_trace_initialized = false;
 
 enum nvmf_target_state {
 	NVMF_INIT_SUBSYSTEM = 0,
@@ -96,13 +103,21 @@ usage(char *program_name)
 	printf("\t[-n max subsystems for target(default: 32)]\n");
 	printf("\t[-r RPC listen address (default /var/tmp/spdk.sock)]\n");
 	printf("\t[-s memory size in MB for DPDK (default: 0MB)]\n");
+	printf("\t[-e tracepoint group names for SPDK trace buffers]\n");
+	printf("\t[--num-trace-entries number of trace entries for each core]\n");
+	printf("\t[--nofdb-defer-trace-init wait for the nofdb_trace_init RPC before initializing trace]\n");
 	printf("\t[-u disable PCI access]\n");
 	printf("\t[--no-huge SPDK is run without hugepages]\n");
 }
 
 static const struct option g_nvmf_cmdline_opts[] = {
 #define NVMF_NO_HUGE        257
+#define NVMF_NUM_TRACE_ENTRIES 258
+#define NVMF_NOFDB_DEFER_TRACE_INIT 259
 	{"no-huge",			no_argument,	NULL, NVMF_NO_HUGE},
+	{"tpoint-group",		required_argument,	NULL, 'e'},
+	{"num-trace-entries",		required_argument,	NULL, NVMF_NUM_TRACE_ENTRIES},
+	{"nofdb-defer-trace-init",	no_argument,		NULL, NVMF_NOFDB_DEFER_TRACE_INIT},
 	{0, 0, 0, 0}
 };
 
@@ -121,6 +136,9 @@ parse_args(int argc, char **argv, struct spdk_env_opts *opts)
 				return -EINVAL;
 			}
 			g_migrate_pg_period_us = value;
+			break;
+		case 'e':
+			g_trace_tpoint_groups = optarg;
 			break;
 		case 'i':
 			value = spdk_strtol(optarg, 10);
@@ -151,6 +169,14 @@ parse_args(int argc, char **argv, struct spdk_env_opts *opts)
 			}
 			opts->mem_size = value;
 			break;
+		case NVMF_NUM_TRACE_ENTRIES:
+			value = spdk_strtol(optarg, 10);
+			if (value <= 0 || !spdk_u64_is_pow2((uint64_t)value)) {
+				fprintf(stderr, "num-trace-entries must be a positive power of 2\n");
+				return -EINVAL;
+			}
+			g_trace_num_entries = (uint64_t)value;
+			break;
 		case 'u':
 			opts->no_pci = true;
 			break;
@@ -160,6 +186,9 @@ parse_args(int argc, char **argv, struct spdk_env_opts *opts)
 		case NVMF_NO_HUGE:
 			opts->no_huge = true;
 			break;
+		case NVMF_NOFDB_DEFER_TRACE_INIT:
+			g_trace_defer_init = true;
+			break;
 		default:
 			usage(argv[0]);
 			return 1;
@@ -168,6 +197,115 @@ parse_args(int argc, char **argv, struct spdk_env_opts *opts)
 
 	return 0;
 }
+
+static int
+nvmf_setup_trace(void)
+{
+	char shm_name[64];
+	char shm_path[128];
+	char *groups, *group, *tmp;
+	uint64_t num_entries;
+	int rc = 0;
+
+	if (g_trace_tpoint_groups == NULL || g_trace_tpoint_groups[0] == '\0') {
+		return 0;
+	}
+	if (g_trace_initialized) {
+		return 0;
+	}
+
+	num_entries = g_trace_num_entries != 0 ? g_trace_num_entries : SPDK_DEFAULT_NUM_TRACE_ENTRIES;
+	if (g_trace_shm_id >= 0) {
+		snprintf(shm_name, sizeof(shm_name), "/nvmf%s%d", SPDK_TRACE_SHM_NAME_BASE,
+			 g_trace_shm_id);
+	} else {
+		snprintf(shm_name, sizeof(shm_name), "/nvmf%spid%d", SPDK_TRACE_SHM_NAME_BASE,
+			 (int)getpid());
+	}
+
+	snprintf(shm_path, sizeof(shm_path), "/dev/shm%s", shm_name);
+	if (unlink(shm_path) != 0 && errno != ENOENT) {
+		fprintf(stderr, "warning: failed to unlink stale SPDK trace shm %s: %s\n",
+			shm_path, spdk_strerror(errno));
+	}
+
+	if (spdk_trace_init(shm_name, num_entries, 0) != 0) {
+		fprintf(stderr, "failed to initialize SPDK trace shm %s\n", shm_name);
+		return -EINVAL;
+	}
+
+	groups = strdup(g_trace_tpoint_groups);
+	if (groups == NULL) {
+		spdk_trace_cleanup();
+		return -ENOMEM;
+	}
+
+	tmp = groups;
+	while ((group = strsep(&tmp, ",")) != NULL) {
+		if (group[0] == '\0') {
+			continue;
+		}
+		if (spdk_trace_enable_tpoint_group(group) != 0) {
+			fprintf(stderr, "failed to enable SPDK trace group: %s\n", group);
+			rc = -EINVAL;
+			break;
+		}
+	}
+	free(groups);
+
+	if (rc != 0) {
+		spdk_trace_cleanup();
+		return rc;
+	}
+
+	fprintf(stderr, "SPDK trace enabled groups=%s entries=%" PRIu64 " shm=/dev/shm%s\n",
+		g_trace_tpoint_groups, num_entries, shm_name);
+	g_trace_initialized = true;
+	return 0;
+}
+
+static void
+rpc_nofdb_trace_init(struct spdk_jsonrpc_request *request,
+		     const struct spdk_json_val *params)
+{
+	struct spdk_json_write_ctx *w;
+	char shm_path[128];
+
+	if (params != NULL) {
+		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
+						 "nofdb_trace_init requires no parameters");
+		return;
+	}
+	if (g_trace_tpoint_groups == NULL || g_trace_tpoint_groups[0] == '\0') {
+		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_STATE,
+						 "target was not started with trace groups");
+		return;
+	}
+	if (nvmf_setup_trace() != 0) {
+		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INTERNAL_ERROR,
+						 "failed to initialize SPDK trace");
+		return;
+	}
+
+	if (g_trace_shm_id >= 0) {
+		snprintf(shm_path, sizeof(shm_path), "/dev/shm/nvmf%s%d",
+			 SPDK_TRACE_SHM_NAME_BASE, g_trace_shm_id);
+	} else {
+		snprintf(shm_path, sizeof(shm_path), "/dev/shm/nvmf%spid%d",
+			 SPDK_TRACE_SHM_NAME_BASE, (int)getpid());
+	}
+
+	w = spdk_jsonrpc_begin_result(request);
+	spdk_json_write_object_begin(w);
+	spdk_json_write_named_bool(w, "initialized", true);
+	spdk_json_write_named_string(w, "groups", g_trace_tpoint_groups);
+	spdk_json_write_named_uint64(w, "entries", g_trace_num_entries != 0 ?
+				    g_trace_num_entries : SPDK_DEFAULT_NUM_TRACE_ENTRIES);
+	spdk_json_write_named_string(w, "tpoint_shm_path", shm_path);
+	spdk_json_write_object_end(w);
+	spdk_jsonrpc_end_result(request, w);
+}
+SPDK_RPC_REGISTER("nofdb_trace_init", rpc_nofdb_trace_init, SPDK_RPC_RUNTIME)
 
 static int
 nvmf_reactor_run(void *arg)
@@ -862,9 +1000,14 @@ main(int argc, char **argv)
 	if (rc != 0) {
 		return rc;
 	}
+	g_trace_shm_id = opts.shm_id;
 
 	if (spdk_env_init(&opts) < 0) {
 		fprintf(stderr, "unable to initialize SPDK env\n");
+		return -EINVAL;
+	}
+	if (!g_trace_defer_init && nvmf_setup_trace() != 0) {
+		spdk_env_fini();
 		return -EINVAL;
 	}
 
@@ -888,6 +1031,9 @@ main(int argc, char **argv)
 	spdk_env_thread_wait_all();
 	nvmf_destroy_threads();
 
+	if (g_trace_initialized) {
+		spdk_trace_cleanup();
+	}
 	spdk_env_fini();
 
 	return rc;
