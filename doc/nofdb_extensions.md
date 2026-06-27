@@ -274,6 +274,12 @@ bounded append-sync guard: after a writable file has accumulated 64 MiB of
 dirty data since the previous sync, `Append()` performs a BlobFS sync before
 returning.
 
+In addition, BlobFS now performs a local clean-buffer reclaim when
+`cache_insert_buffer()` cannot immediately allocate a new cache buffer. This is
+needed because the upstream background cache-pool poller may reclaim clean
+buffers too slowly for the NoFDB revision 10M-record write load under a 512 MiB
+BlobFS cache.
+
 The append-sync guard can be adjusted with:
 
 ```bash
@@ -288,6 +294,7 @@ Set it to `0` to disable the guard. The NoFDB revision harness uses the default
 | File | Role |
 | --- | --- |
 | `lib/rocksdb/env_spdk.cc` | Implements real `Flush()` behavior and the bounded append-sync guard for BlobFS-backed RocksDB files. |
+| `lib/blobfs/blobfs.c` | Reclaims already-flushed clean buffers from the current file before returning `ENOMEM` from cache-buffer allocation. |
 
 ## Local Artifact Policy
 

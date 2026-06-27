@@ -2219,6 +2219,26 @@ _remove_file_from_cache_pool(void *ctx)
 	TAILQ_REMOVE(&g_caches, file, cache_tailq);
 }
 
+static void
+reclaim_file_cache_buffers_locked(struct spdk_file *file)
+{
+	bool had_buffers = file->tree->present_mask != 0;
+
+	if (!had_buffers) {
+		return;
+	}
+
+	tree_free_buffers(file->tree);
+
+	if (tree_find_buffer(file->tree, file->append_pos) == NULL) {
+		file->last = NULL;
+	}
+
+	if (file->tree->present_mask == 0) {
+		spdk_thread_send_msg(g_cache_pool_thread, _remove_file_from_cache_pool, file);
+	}
+}
+
 static struct cache_buffer *
 cache_insert_buffer(struct spdk_file *file, uint64_t offset)
 {
@@ -2237,6 +2257,7 @@ cache_insert_buffer(struct spdk_file *file, uint64_t offset)
 		if (buf->buf) {
 			break;
 		}
+		reclaim_file_cache_buffers_locked(file);
 		if (count++ == 100) {
 			SPDK_ERRLOG("Could not allocate cache buffer for file=%p on offset=%jx\n",
 				    file, offset);
