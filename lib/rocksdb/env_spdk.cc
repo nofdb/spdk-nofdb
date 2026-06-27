@@ -128,13 +128,23 @@ class SpdkSequentialFile : public SequentialFile
 {
 	struct spdk_file *mFile;
 	uint64_t mOffset;
+	bool mStorageProbeRead;
 public:
-	SpdkSequentialFile(struct spdk_file *file) : mFile(file), mOffset(0) {}
+	SpdkSequentialFile(struct spdk_file *file, bool storage_probe_read)
+		: mFile(file), mOffset(0), mStorageProbeRead(storage_probe_read) {}
 	virtual ~SpdkSequentialFile();
 
 	virtual Status Read(size_t n, Slice *result, char *scratch) override;
 	virtual Status Skip(uint64_t n) override;
 	virtual Status InvalidateCache(size_t offset, size_t length) override;
+	virtual bool use_direct_io() const override
+	{
+		return mStorageProbeRead;
+	}
+	virtual size_t GetRequiredBufferAlignment() const override
+	{
+		return 1;
+	}
 };
 
 SpdkSequentialFile::~SpdkSequentialFile(void)
@@ -149,7 +159,11 @@ SpdkSequentialFile::Read(size_t n, Slice *result, char *scratch)
 	int64_t ret;
 
 	set_channel();
-	ret = spdk_file_read(mFile, g_sync_args.channel, scratch, mOffset, n);
+	if (mStorageProbeRead) {
+		ret = spdk_file_read_with_storage_probe(mFile, g_sync_args.channel, scratch, mOffset, n);
+	} else {
+		ret = spdk_file_read(mFile, g_sync_args.channel, scratch, mOffset, n);
+	}
 	if (ret >= 0) {
 		mOffset += ret;
 		*result = Slice(scratch, ret);
@@ -177,12 +191,22 @@ SpdkSequentialFile::InvalidateCache(__attribute__((unused)) size_t offset,
 class SpdkRandomAccessFile : public RandomAccessFile
 {
 	struct spdk_file *mFile;
+	bool mStorageProbeRead;
 public:
-	SpdkRandomAccessFile(struct spdk_file *file) : mFile(file) {}
+	SpdkRandomAccessFile(struct spdk_file *file, bool storage_probe_read)
+		: mFile(file), mStorageProbeRead(storage_probe_read) {}
 	virtual ~SpdkRandomAccessFile();
 
 	virtual Status Read(uint64_t offset, size_t n, Slice *result, char *scratch) const override;
 	virtual Status InvalidateCache(size_t offset, size_t length) override;
+	virtual bool use_direct_io() const override
+	{
+		return mStorageProbeRead;
+	}
+	virtual size_t GetRequiredBufferAlignment() const override
+	{
+		return 1;
+	}
 };
 
 SpdkRandomAccessFile::~SpdkRandomAccessFile(void)
@@ -197,7 +221,11 @@ SpdkRandomAccessFile::Read(uint64_t offset, size_t n, Slice *result, char *scrat
 	int64_t rc;
 
 	set_channel();
-	rc = spdk_file_read(mFile, g_sync_args.channel, scratch, offset, n);
+	if (mStorageProbeRead) {
+		rc = spdk_file_read_with_storage_probe(mFile, g_sync_args.channel, scratch, offset, n);
+	} else {
+		rc = spdk_file_read(mFile, g_sync_args.channel, scratch, offset, n);
+	}
 	if (rc >= 0) {
 		*result = Slice(scratch, rc);
 		return Status::OK();
@@ -385,10 +413,12 @@ private:
 	std::string mDirectory;
 	std::string mConfig;
 	std::string mBdev;
+	bool mEnableReadStorageProbe;
 
 public:
 	SpdkEnv(Env *base_env, const std::string &dir, const std::string &conf,
-		const std::string &bdev, uint64_t cache_size_in_mb);
+		const std::string &bdev, uint64_t cache_size_in_mb,
+		bool enable_read_storage_probe);
 
 	virtual ~SpdkEnv();
 
@@ -405,7 +435,8 @@ public:
 			rc = spdk_fs_open_file(g_fs, g_sync_args.channel,
 					       name.c_str(), 0, &file);
 			if (rc == 0) {
-				result->reset(new SpdkSequentialFile(file));
+				result->reset(new SpdkSequentialFile(file,
+					mEnableReadStorageProbe && options.use_direct_reads));
 				return Status::OK();
 			} else {
 				/* Myrocks engine uses errno(ENOENT) as one
@@ -433,7 +464,8 @@ public:
 			rc = spdk_fs_open_file(g_fs, g_sync_args.channel,
 					       name.c_str(), 0, &file);
 			if (rc == 0) {
-				result->reset(new SpdkRandomAccessFile(file));
+				result->reset(new SpdkRandomAccessFile(file,
+					mEnableReadStorageProbe && options.use_direct_reads));
 				return Status::OK();
 			} else {
 				errno = -rc;
@@ -704,8 +736,10 @@ initialize_spdk(void *arg)
 }
 
 SpdkEnv::SpdkEnv(Env *base_env, const std::string &dir, const std::string &conf,
-		 const std::string &bdev, uint64_t cache_size_in_mb)
-	: EnvWrapper(base_env), mDirectory(dir), mConfig(conf), mBdev(bdev)
+		 const std::string &bdev, uint64_t cache_size_in_mb,
+		 bool enable_read_storage_probe)
+	: EnvWrapper(base_env), mDirectory(dir), mConfig(conf), mBdev(bdev),
+	  mEnableReadStorageProbe(enable_read_storage_probe)
 {
 	struct spdk_app_opts *opts = new struct spdk_app_opts;
 
@@ -751,10 +785,13 @@ SpdkEnv::~SpdkEnv()
 }
 
 Env *NewSpdkEnv(Env *base_env, const std::string &dir, const std::string &conf,
-		const std::string &bdev, uint64_t cache_size_in_mb)
+		const std::string &bdev, uint64_t cache_size_in_mb,
+		bool enable_read_storage_probe)
 {
 	try {
-		SpdkEnv *spdk_env = new SpdkEnv(base_env, dir, conf, bdev, cache_size_in_mb);
+		SpdkEnv *spdk_env = new SpdkEnv(base_env, dir, conf, bdev,
+						cache_size_in_mb,
+						enable_read_storage_probe);
 		if (g_fs != NULL) {
 			return spdk_env;
 		} else {

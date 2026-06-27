@@ -23,6 +23,7 @@
 	spdk_file_get_length;
 	spdk_file_write;
 	spdk_file_read;
+	spdk_file_read_with_storage_probe;
 	spdk_fs_set_cache_size;
 	spdk_fs_get_cache_size;
 	spdk_file_set_priority;

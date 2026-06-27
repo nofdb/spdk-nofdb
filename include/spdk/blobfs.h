@@ -359,6 +359,29 @@ int64_t spdk_file_read(struct spdk_file *file, struct spdk_fs_thread_ctx *ctx,
 		       void *payload, uint64_t offset, uint64_t length);
 
 /**
+ * Read data using normal BlobFS cache semantics while forcing a backing blob
+ * read for each requested cache segment.  Cache hits still return cached data,
+ * but the function waits for a storage read into a temporary buffer before
+ * returning.  Cache misses use the normal backing read and do not issue a
+ * second probe read.
+ *
+ * This is intended for RocksDB SST read latency probing, not as a general
+ * O_DIRECT replacement.
+ *
+ * \param file File to read.
+ * \param ctx The thread context for this operation.
+ * \param payload The specified buffer which will store the obtained data.
+ * \param offset The beginning position to read.
+ * \param length The size in bytes of data to read.
+ *
+ * \return bytes read on success, negated errno on failure.
+ */
+int64_t spdk_file_read_with_storage_probe(struct spdk_file *file,
+					  struct spdk_fs_thread_ctx *ctx,
+					  void *payload, uint64_t offset,
+					  uint64_t length);
+
+/**
  * Set cache size for the blobstore filesystem.
  *
  * \param size_in_mb Cache size in megabytes.

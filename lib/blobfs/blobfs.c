@@ -2555,6 +2555,31 @@ __send_rw_from_file(struct spdk_file *file, void *payload,
 	return 0;
 }
 
+static int
+__send_rw_from_file_sync(struct spdk_file *file, void *payload,
+			 uint64_t offset, uint64_t length, bool is_read,
+			 struct spdk_fs_channel *channel)
+{
+	struct rw_from_file_arg arg = {};
+	int rc;
+
+	if (length == 0) {
+		return 0;
+	}
+
+	arg.channel = channel;
+	arg.rwerrno = 0;
+	rc = __send_rw_from_file(file, payload, offset, length, is_read, &arg);
+	if (rc != 0) {
+		if (rc == -ENOMEM) {
+			sem_wait(&channel->sem);
+		}
+		return rc;
+	}
+	sem_wait(&channel->sem);
+	return arg.rwerrno;
+}
+
 int
 spdk_file_write(struct spdk_file *file, struct spdk_fs_thread_ctx *ctx,
 		void *payload, uint64_t offset, uint64_t length)
@@ -2841,6 +2866,105 @@ spdk_file_read(struct spdk_file *file, struct spdk_fs_thread_ctx *ctx,
 		return final_length;
 	} else {
 		return arg.rwerrno;
+	}
+}
+
+int64_t
+spdk_file_read_with_storage_probe(struct spdk_file *file, struct spdk_fs_thread_ctx *ctx,
+				  void *payload, uint64_t offset, uint64_t length)
+{
+	struct spdk_fs_channel *channel = (struct spdk_fs_channel *)ctx;
+	uint64_t final_offset, final_length;
+	struct cache_buffer *buf;
+	uint64_t read_len;
+	uint8_t *cur_payload = payload;
+	int rwerrno = 0;
+
+	pthread_spin_lock(&file->lock);
+
+	BLOBFS_TRACE_RW(file, "storage_probe offset=%ju length=%ju\n", offset, length);
+
+	file->open_for_writing = false;
+
+	if (length == 0 || offset >= file->append_pos) {
+		pthread_spin_unlock(&file->lock);
+		return 0;
+	}
+
+	if (offset + length > file->append_pos) {
+		length = file->append_pos - offset;
+	}
+
+	if (offset != file->next_seq_offset) {
+		file->seq_byte_count = 0;
+	}
+	file->seq_byte_count += length;
+	file->next_seq_offset = offset + length;
+	if (file->seq_byte_count >= CACHE_READAHEAD_THRESHOLD) {
+		check_readahead(file, offset, channel);
+		check_readahead(file, offset + CACHE_BUFFER_SIZE, channel);
+	}
+
+	final_length = 0;
+	final_offset = offset + length;
+	while (offset < final_offset) {
+		int ret = 0;
+		length = NEXT_CACHE_BUFFER_OFFSET(offset) - offset;
+		if (length > (final_offset - offset)) {
+			length = final_offset - offset;
+		}
+
+		buf = tree_find_filled_buffer(file->tree, offset);
+		if (buf == NULL) {
+			pthread_spin_unlock(&file->lock);
+			ret = __send_rw_from_file_sync(file, cur_payload, offset, length, true, channel);
+			pthread_spin_lock(&file->lock);
+		} else {
+			void *probe_payload = NULL;
+
+			read_len = length;
+			if ((offset + length) > (buf->offset + buf->bytes_filled)) {
+				read_len = buf->offset + buf->bytes_filled - offset;
+			}
+			BLOBFS_TRACE(file, "storage_probe cache hit %p offset=%ju length=%ju\n",
+				     cur_payload, offset, read_len);
+			memcpy(cur_payload, &buf->buf[offset - buf->offset], read_len);
+			if ((offset + read_len) % CACHE_BUFFER_SIZE == 0) {
+				tree_remove_buffer(file->tree, buf);
+				if (file->tree->present_mask == 0) {
+					spdk_thread_send_msg(g_cache_pool_thread, _remove_file_from_cache_pool, file);
+				}
+			}
+
+			if (read_len > 0) {
+				probe_payload = malloc(read_len);
+				if (probe_payload == NULL) {
+					ret = -ENOMEM;
+				} else {
+					pthread_spin_unlock(&file->lock);
+					ret = __send_rw_from_file_sync(file, probe_payload, offset,
+								       read_len, true, channel);
+					free(probe_payload);
+					pthread_spin_lock(&file->lock);
+				}
+			}
+		}
+
+		if (ret == 0) {
+			final_length += length;
+		} else {
+			rwerrno = ret;
+			break;
+		}
+		cur_payload += length;
+		offset += length;
+	}
+	pthread_spin_unlock(&file->lock);
+
+	if (rwerrno == 0) {
+		return final_length;
+	} else {
+		return rwerrno;
 	}
 }
 
