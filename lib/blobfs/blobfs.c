@@ -2270,6 +2270,7 @@ static struct cache_buffer *
 cache_insert_buffer(struct spdk_file *file, uint64_t offset)
 {
 	struct cache_buffer *buf;
+	struct cache_buffer *existing;
 	uint32_t count = 0;
 	uint32_t max_retries = cache_alloc_retry_count();
 	bool need_update = false;
@@ -2292,7 +2293,19 @@ cache_insert_buffer(struct spdk_file *file, uint64_t offset)
 			free(buf);
 			return NULL;
 		}
+		/*
+		 * Callers hold file->lock while inserting cache buffers. Drop it
+		 * during the bounded wait so flush completions can mark buffers
+		 * clean and the reclaim path can return them to the pool.
+		 */
+		pthread_spin_unlock(&file->lock);
 		usleep(BLOBFS_CACHE_POOL_POLL_PERIOD_IN_US);
+		pthread_spin_lock(&file->lock);
+		existing = tree_find_buffer(file->tree, offset);
+		if (existing != NULL) {
+			free(buf);
+			return existing;
+		}
 	} while (true);
 
 	buf->buf_size = CACHE_BUFFER_SIZE;

@@ -280,7 +280,10 @@ needed because the upstream background cache-pool poller may reclaim clean
 buffers too slowly for the NoFDB revision 10M-record write load under a 512 MiB
 BlobFS cache. The cache-buffer allocation wait is also extended from the
 upstream-style short retry window to a bounded wait that gives in-flight BlobFS
-flushes time to return buffers to the pool before reporting `ENOMEM`.
+flushes time to return buffers to the pool before reporting `ENOMEM`. The wait
+drops `file->lock` between retry attempts; otherwise the allocating thread can
+block BlobFS flush completions from marking dirty buffers clean, turning cache
+pressure into a self-inflicted `ENOMEM`.
 
 The append-sync guard can be adjusted with:
 
