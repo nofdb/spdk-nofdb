@@ -32,6 +32,26 @@ volatile bool g_spdk_start_failure = false;
 
 void SpdkInitializeThread(void);
 
+static uint64_t
+get_append_sync_interval_bytes(void)
+{
+	static uint64_t interval = []() -> uint64_t {
+		const char *env = getenv("NOFDB_SPDK_BLOBFS_APPEND_SYNC_INTERVAL_MB");
+		char *end = NULL;
+		unsigned long long mb = 64;
+
+		if (env != NULL && env[0] != '\0') {
+			unsigned long long parsed = strtoull(env, &end, 10);
+			if (end != env && *end == '\0') {
+				mb = parsed;
+			}
+		}
+		return mb * 1024ULL * 1024ULL;
+	}();
+
+	return interval;
+}
+
 class SpdkThreadCtx
 {
 public:
@@ -246,9 +266,10 @@ class SpdkWritableFile : public WritableFile
 {
 	struct spdk_file *mFile;
 	uint64_t mSize;
+	uint64_t mLastSyncSize;
 
 public:
-	SpdkWritableFile(struct spdk_file *file) : mFile(file), mSize(0) {}
+	SpdkWritableFile(struct spdk_file *file) : mFile(file), mSize(0), mLastSyncSize(0) {}
 	~SpdkWritableFile()
 	{
 		if (mFile != NULL) {
@@ -288,7 +309,7 @@ public:
 	virtual Status Append(const Slice &data) override;
 	virtual Status Flush() override
 	{
-		return Status::OK();
+		return Sync();
 	}
 	virtual Status Sync() override
 	{
@@ -297,6 +318,7 @@ public:
 		set_channel();
 		rc = spdk_file_sync(mFile, g_sync_args.channel);
 		if (!rc) {
+			mLastSyncSize = mSize;
 			return Status::OK();
 		} else {
 			errno = -rc;
@@ -310,6 +332,7 @@ public:
 		set_channel();
 		rc = spdk_file_sync(mFile, g_sync_args.channel);
 		if (!rc) {
+			mLastSyncSize = mSize;
 			return Status::OK();
 		} else {
 			errno = -rc;
@@ -382,6 +405,10 @@ SpdkWritableFile::Append(const Slice &data)
 	rc = spdk_file_write(mFile, g_sync_args.channel, (void *)data.data(), mSize, data.size());
 	if (rc >= 0) {
 		mSize += data.size();
+		uint64_t interval = get_append_sync_interval_bytes();
+		if (interval > 0 && mSize - mLastSyncSize >= interval) {
+			return Sync();
+		}
 		return Status::OK();
 	} else {
 		errno = -rc;

@@ -16,6 +16,7 @@ These extensions were added for the NoFDB paper revision task.
 | Replicated bdev shim | `6154540` | `101851011281 <10185101281@stu.ecnu.edu.cn>` | Build the NoFDB revision replicated-bdev baseline into SPDK's bdev/fio path. |
 | BlobFS RocksDB Env shutdown | `360b05f` | `101851011281 <10185101281@stu.ecnu.edu.cn>` | Avoid double-closing BlobFS files during RocksDB Env teardown in revision BlobFS/YCSB baselines. |
 | BlobFS sync monitor | `pending` | `101851011281 <10185101281@stu.ecnu.edu.cn>` | Expose summary-only BlobFS WAL sync internal counters for NoFDB revision latency-breakdown diagnostics. |
+| BlobFS bounded write-cache flush | `pending` | `101851011281 <10185101281@stu.ecnu.edu.cn>` | Bound BlobFS write-cache residency for cache-limited RocksDB baselines. |
 
 The external experiment-management record for these changes lives in the NoFDB
 main repository under `doc/revision/`. This file is the internal SPDK-fork
@@ -252,6 +253,41 @@ to read these counters.
 | `include/spdk/blobfs.h` | Declares the monitor stats and reset/snapshot API. |
 | `lib/blobfs/blobfs.c` | Records summary counters in `_file_sync()`, `__file_flush_done()`, and `__file_cache_finish_sync()`. |
 | `lib/blobfs/spdk_blobfs.map` | Exports the monitor API from the BlobFS library. |
+
+## BlobFS Bounded Write-Cache Flush
+
+### Problem
+
+NoFDB revision baselines intentionally limit RocksDB block cache and BlobFS
+cache so that read-heavy workloads do not get an unbounded memory-cache
+advantage over NoFDB. However, SPDK BlobFS uses the same cache pool for file
+write buffering. The imported RocksDB Env implementation returned success from
+`WritableFile::Flush()` without flushing BlobFS data. Under the 10M-record
+YCSB load with a 512 MiB BlobFS cache, RocksDB SST/WAL writes can therefore
+hold too many BlobFS cache buffers and fail with `Cannot allocate memory`.
+
+### Behavior Change
+
+This fork maps RocksDB `WritableFile::Flush()` to BlobFS `spdk_file_sync()` so
+RocksDB flush requests actually drain BlobFS write buffers. It also adds a
+bounded append-sync guard: after a writable file has accumulated 64 MiB of
+dirty data since the previous sync, `Append()` performs a BlobFS sync before
+returning.
+
+The append-sync guard can be adjusted with:
+
+```bash
+NOFDB_SPDK_BLOBFS_APPEND_SYNC_INTERVAL_MB=64
+```
+
+Set it to `0` to disable the guard. The NoFDB revision harness uses the default
+64 MiB setting.
+
+### Code Scope
+
+| File | Role |
+| --- | --- |
+| `lib/rocksdb/env_spdk.cc` | Implements real `Flush()` behavior and the bounded append-sync guard for BlobFS-backed RocksDB files. |
 
 ## Local Artifact Policy
 
