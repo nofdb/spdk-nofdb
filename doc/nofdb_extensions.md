@@ -278,7 +278,9 @@ In addition, BlobFS now performs a local clean-buffer reclaim when
 `cache_insert_buffer()` cannot immediately allocate a new cache buffer. This is
 needed because the upstream background cache-pool poller may reclaim clean
 buffers too slowly for the NoFDB revision 10M-record write load under a 512 MiB
-BlobFS cache.
+BlobFS cache. The cache-buffer allocation wait is also extended from the
+upstream-style short retry window to a bounded wait that gives in-flight BlobFS
+flushes time to return buffers to the pool before reporting `ENOMEM`.
 
 The append-sync guard can be adjusted with:
 
@@ -289,12 +291,22 @@ NOFDB_SPDK_BLOBFS_APPEND_SYNC_INTERVAL_MB=64
 Set it to `0` to disable the guard. The NoFDB revision harness uses the default
 64 MiB setting.
 
+The allocation retry window can be adjusted with:
+
+```bash
+NOFDB_SPDK_BLOBFS_CACHE_ALLOC_RETRY_MS=30000
+```
+
+The default is 30 seconds. This does not increase the BlobFS cache size; it only
+prevents a transient cache-buffer shortage from being treated as a hard write
+failure while dirty buffers are still being flushed or reclaimed.
+
 ### Code Scope
 
 | File | Role |
 | --- | --- |
 | `lib/rocksdb/env_spdk.cc` | Implements real `Flush()` behavior and the bounded append-sync guard for BlobFS-backed RocksDB files. |
-| `lib/blobfs/blobfs.c` | Reclaims already-flushed clean buffers from the current file before returning `ENOMEM` from cache-buffer allocation. |
+| `lib/blobfs/blobfs.c` | Reclaims already-flushed clean buffers from the current file and waits for in-flight flush/reclaim progress before returning `ENOMEM` from cache-buffer allocation. |
 
 ## Local Artifact Policy
 

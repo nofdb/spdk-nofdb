@@ -2239,11 +2239,39 @@ reclaim_file_cache_buffers_locked(struct spdk_file *file)
 	}
 }
 
+static uint32_t
+cache_alloc_retry_count(void)
+{
+	const char *env = getenv("NOFDB_SPDK_BLOBFS_CACHE_ALLOC_RETRY_MS");
+	char *end = NULL;
+	uint64_t retry_ms = 30000;
+	uint64_t retries;
+
+	if (env != NULL && env[0] != '\0') {
+		uint64_t parsed = strtoull(env, &end, 10);
+
+		if (end != env && *end == '\0') {
+			retry_ms = parsed;
+		}
+	}
+
+	retries = (retry_ms * 1000ULL) / BLOBFS_CACHE_POOL_POLL_PERIOD_IN_US;
+	if (retries == 0) {
+		retries = 1;
+	}
+	if (retries > UINT32_MAX) {
+		retries = UINT32_MAX;
+	}
+
+	return (uint32_t)retries;
+}
+
 static struct cache_buffer *
 cache_insert_buffer(struct spdk_file *file, uint64_t offset)
 {
 	struct cache_buffer *buf;
-	int count = 0;
+	uint32_t count = 0;
+	uint32_t max_retries = cache_alloc_retry_count();
 	bool need_update = false;
 
 	buf = calloc(1, sizeof(*buf));
@@ -2258,7 +2286,7 @@ cache_insert_buffer(struct spdk_file *file, uint64_t offset)
 			break;
 		}
 		reclaim_file_cache_buffers_locked(file);
-		if (count++ == 100) {
+		if (count++ >= max_retries) {
 			SPDK_ERRLOG("Could not allocate cache buffer for file=%p on offset=%jx\n",
 				    file, offset);
 			free(buf);
