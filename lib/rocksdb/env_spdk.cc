@@ -797,6 +797,7 @@ SpdkEnv::SpdkEnv(Env *base_env, const std::string &dir, const std::string &conf,
 	opts->json_config_file = mConfig.c_str();
 	opts->shutdown_cb = rocksdb_shutdown;
 	opts->tpoint_group_mask = "0x80";
+	opts->unlink_hugepage = true;
 	const char *core_mask_env = getenv("NOFDB_SPDK_CORE_MASK");
 	if (core_mask_env != NULL && core_mask_env[0] != '\0') {
 		opts->reactor_mask = core_mask_env;
