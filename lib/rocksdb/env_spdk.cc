@@ -4,6 +4,7 @@
  */
 
 #include "rocksdb/env.h"
+#include <climits>
 #include <cstdlib>
 #include <set>
 #include <iostream>
@@ -50,6 +51,27 @@ get_append_sync_interval_bytes(void)
 	}();
 
 	return interval;
+}
+
+static bool
+parse_long_env(const char *name, long min_value, long max_value, long *out)
+{
+	const char *env = getenv(name);
+	char *end = NULL;
+	long parsed;
+
+	if (env == NULL || env[0] == '\0') {
+		return false;
+	}
+
+	parsed = strtol(env, &end, 0);
+	if (end == env || *end != '\0' || parsed < min_value || parsed > max_value) {
+		std::cerr << "Ignoring invalid " << name << "=" << env << std::endl;
+		return false;
+	}
+
+	*out = parsed;
+	return true;
 }
 
 class SpdkThreadCtx
@@ -775,20 +797,28 @@ SpdkEnv::SpdkEnv(Env *base_env, const std::string &dir, const std::string &conf,
 	opts->json_config_file = mConfig.c_str();
 	opts->shutdown_cb = rocksdb_shutdown;
 	opts->tpoint_group_mask = "0x80";
+	const char *core_mask_env = getenv("NOFDB_SPDK_CORE_MASK");
+	if (core_mask_env != NULL && core_mask_env[0] != '\0') {
+		opts->reactor_mask = core_mask_env;
+	}
+	long mem_size_mb = 0;
+	if (parse_long_env("NOFDB_SPDK_MEM_MB", 0, INT_MAX, &mem_size_mb)) {
+		opts->mem_size = static_cast<int>(mem_size_mb);
+	}
 	opts->iova_mode = getenv("NOFDB_SPDK_IOVA_MODE");
 	if (opts->iova_mode == NULL || opts->iova_mode[0] == '\0') {
 		opts->iova_mode = "va";
 	}
-	const char *shm_id_env = getenv("NOFDB_SPDK_SHM_ID");
-	if (shm_id_env != NULL && shm_id_env[0] != '\0') {
-		char *end = NULL;
-		long shm_id = strtol(shm_id_env, &end, 10);
-		if (end != shm_id_env && *end == '\0' && shm_id >= 0) {
-			opts->shm_id = static_cast<int>(shm_id);
-		} else {
-			std::cerr << "Ignoring invalid NOFDB_SPDK_SHM_ID=" << shm_id_env << std::endl;
-		}
+	long shm_id = 0;
+	if (parse_long_env("NOFDB_SPDK_SHM_ID", 0, INT_MAX, &shm_id)) {
+		opts->shm_id = static_cast<int>(shm_id);
 	}
+	std::cerr << "SPDK RocksDB env init: core_mask="
+		  << (opts->reactor_mask ? opts->reactor_mask : "")
+		  << " mem_size_mb=" << opts->mem_size
+		  << " shm_id=" << opts->shm_id
+		  << " iova_mode=" << (opts->iova_mode ? opts->iova_mode : "")
+		  << std::endl;
 
 	spdk_fs_set_cache_size(cache_size_in_mb);
 	g_bdev_name = mBdev;
